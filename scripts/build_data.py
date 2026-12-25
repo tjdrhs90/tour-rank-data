@@ -11,6 +11,7 @@ import collections
 import datetime
 import gzip
 import json
+import math
 import os
 import re
 import sys
@@ -22,23 +23,27 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from enrich import enrich
+
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = 1  # 앱 lib/data/models.dart RegionRank.schema 와 같이 올린다
-HUB, REL = "LocgoHubTarService1", "TarRlteTarService1"
+HUB, REL, KOR = "LocgoHubTarService1/areaBasedList1", "TarRlteTarService1/areaBasedList1", "KorService2/areaBasedList2"
 KINDS = ("spot", "food", "cafe", "stay")
 LIMIT = {"spot": 100, "food": 50, "cafe": 30, "stay": 50}
 MONTHS = 13
+COORDS = ROOT / "coords.json"  # 맛집·카페 좌표. 상가 파일로 한 번 찾은 것을 남겨 둔다
 LINKS_PER_KIND = 5
 REORG = "202607"  # 전남광주통합특별시 출범. 이 달부터 새 시군구 코드(regions.json c), 전에는 old 로 묻는다
 MIN_SOURCES = 2  # 관광지 한 곳에서만 나온 음식점은 우연일 수 있어 뺀다
+# 갈래 이름(카페·숙소)보다 자세히 말해 주는 것이 없으면 비운다
 TYPE_LABEL = {
     "자연경관(하천/해양)": "바다·강·계곡", "자연경관(산)": "산", 
     "랜드마크관광": "명소", "종교성지": "절·성당", "역사유적지": "유적지", "웰니스관광": "온천·휴양",
     "육상레저스포츠": "레저", "수상레저스포츠": "물놀이 레저", "기타레저스포츠": "레저", "레저스포츠시설": "레저",
-    "기타관광": "그 밖", "기타문화관광지": "문화", "복합관광시설": "유원지", "카페/찻집": "카페",
-    "전문음식": "전문점", "간이음식": "빵·간식", "외국식": "세계 음식", "음식점기타": "그 밖",
-    "콘도미니엄": "콘도·리조트", "펜션/민박": "펜션·민박", "기타숙박": "그 밖",
-    "자연관광": "자연", "문화관광": "문화", "역사관광": "역사", "레저스포츠": "레저", "체험관광": "체험", "숙박": "숙소",
+    "기타관광": "명소", "기타문화관광지": "문화", "복합관광시설": "유원지", "카페/찻집": "",
+    "전문음식": "전문점", "간이음식": "빵·간식", "외국식": "세계 음식", "음식점기타": "",
+    "콘도미니엄": "콘도·리조트", "펜션/민박": "펜션·민박", "기타숙박": "",
+    "자연관광": "자연", "문화관광": "문화", "역사관광": "역사", "레저스포츠": "레저", "체험관광": "체험", "숙박": "",
     "체험관광기타": "체험", "농/산/어촌체험": "체험", "공예체험": "체험", "자연생태": "자연", "자연관광(산)": "산",
     "역사유물": "역사", "도시/지역문화관광": "문화", "항공레저스포츠": "레저", "기타쇼핑시설": "쇼핑",
     "전문매장/상가": "쇼핑", "대형마트": "쇼핑", "면세점": "쇼핑", "쇼핑몰": "쇼핑", "백화점": "쇼핑", "호스텔": "모텔·호스텔",
@@ -69,10 +74,10 @@ class Pace:
 PACE = collections.defaultdict(Pace)
 
 
-def fetch_page(svc, ym, code, page):
+def fetch_page(svc, page, **query):
     q = dict(serviceKey=os.environ["DATA_GO_KR_KEY"], MobileOS="ETC", MobileApp="app", _type="json",
-             numOfRows=1000, pageNo=page, baseYm=ym, areaCd=code[:2], signguCd=code)
-    url = f"https://apis.data.go.kr/B551011/{svc}/areaBasedList1?" + urllib.parse.urlencode(q)
+             numOfRows=1000, pageNo=page, **query)
+    url = f"https://apis.data.go.kr/B551011/{svc}?" + urllib.parse.urlencode(q)
     err, penalty = "?", 0.0
     for attempt in range(6):
         PACE[svc].wait(penalty)
@@ -92,21 +97,30 @@ def fetch_page(svc, ym, code, page):
         except Exception as e:  # 주소에 키가 들어 있어 예외 내용을 찍지 않는다
             err = type(e).__name__
         time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"{svc} {ym} {code} p{page}: {err}")
+    raise RuntimeError(f"{svc} {query} p{page}: {err}")
 
 
-def fetch(svc, ym, code):
-    path = ROOT / "raw" / ym / svc / f"{code}.json"
+def fetch_rows(svc, **query):
+    total, rows = fetch_page(svc, 1, **query)
+    for page in range(2, (total + 999) // 1000 + 1):
+        rows += fetch_page(svc, page, **query)[1]
+    if len(rows) != total:
+        raise RuntimeError(f"{svc} {query}: {len(rows)}/{total}건")
+    return rows
+
+
+def cached(path, get):
     if path.exists():
         return json.loads(path.read_text())
-    total, rows = fetch_page(svc, ym, code, 1)
-    for page in range(2, (total + 999) // 1000 + 1):
-        rows += fetch_page(svc, ym, code, page)[1]
-    if len(rows) != total:
-        raise RuntimeError(f"{svc} {ym} {code}: {len(rows)}/{total}건")
+    rows = get()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(rows, ensure_ascii=False))
     return rows
+
+
+def fetch(svc, ym, code):
+    return cached(ROOT / "raw" / ym / svc.split("/")[0] / f"{code}.json",
+                  lambda: fetch_rows(svc, baseYm=ym, areaCd=code[:2], signguCd=code))
 
 
 def load_regions():
@@ -122,6 +136,10 @@ def fetch_all(svc, ym, regions):
     for x in (x for part in rows for x in part if "rlteSignguCd" in x):
         x["rlteSignguCd"] = renamed.get(x["rlteSignguCd"], x["rlteSignguCd"])
     return {r["c"]: part for r, part in zip(regions, rows)}
+
+
+def closed(name):
+    return bool(re.search(r"영업종료|폐업|폐점", name))
 
 
 def clean(name):
@@ -157,7 +175,7 @@ def rank_month(hub, rel):
         for r in rows:
             small[r["rlteTatsCd"]] = r["rlteCtgrySclsNm"]
             kind = rel_kind(r)
-            if kind in ("food", "cafe"):
+            if kind in ("food", "cafe") and not closed(r["rlteTatsNm"]):
                 key, cd = (r["rlteSignguCd"], kind), r["rlteTatsCd"]
                 score[key][cd] += 1 / (int(r["rlteRank"]) + 4) ** 0.5
                 sources[cd] += 1
@@ -168,7 +186,7 @@ def rank_month(hub, rel):
         for r in sorted(rows, key=lambda r: int(r["hubRank"])):
             cd = r["hubTatsCd"]
             t = small.get(cd, r["hubCtgryMclsNm"])
-            if t == "교통시설" or re.search(r"(터미널|역)$", r["hubTatsNm"]) and r["hubCtgryMclsNm"] == "기타관광":
+            if closed(r["hubTatsNm"]) or t == "교통시설" or re.search(r"(터미널|역)$", r["hubTatsNm"]) and r["hubCtgryMclsNm"] == "기타관광":
                 continue
             kind = "stay" if r["hubCtgryLclsNm"] == "숙박" else "spot"
             table[kind].append((short(cd), clean(r["hubTatsNm"]), label(t)))
@@ -180,15 +198,16 @@ def rank_month(hub, rel):
 
 
 def links_of(rel):
+    """관광지 id → 함께 간 곳 [(id, 이름, 갈래, 종류, 지역)]. 갈래마다 앞에서 다섯."""
     out = collections.defaultdict(list)
     count = collections.Counter()
     for rows in rel.values():
         for r in sorted(rows, key=lambda r: int(r["rlteRank"])):
             kind, src = rel_kind(r), short(r["tAtsCd"])
-            if r["rlteCtgrySclsNm"] == "교통시설" or count[src, kind] >= LINKS_PER_KIND:
+            if r["rlteCtgrySclsNm"] == "교통시설" or closed(r["rlteTatsNm"]) or count[src, kind] >= LINKS_PER_KIND:
                 continue
             count[src, kind] += 1
-            out[src].append([clean(r["rlteTatsNm"]), kind, label(r["rlteCtgrySclsNm"]), r["rlteSignguCd"]])
+            out[src].append([short(r["rlteTatsCd"]), clean(r["rlteTatsNm"]), kind, label(r["rlteCtgrySclsNm"]), r["rlteSignguCd"]])
     return out
 
 
@@ -216,17 +235,41 @@ def load_history(ym):
     return json.loads(gzip.decompress(p.read_bytes())) if p.exists() else None
 
 
-def region_file(code, ym, table, months, hist, links):
+def region_file(code, ym, table, months, hist, links, extra):
+    """i id, n 이름, t 종류, r 순위, h 달별 순위, y·x 좌표, p [사진, 공공누리 유형], l 함께 간 곳 id.
+    함께 간 곳 가운데 이 파일 순위에 없는 곳은 o 에 따로 적는다(k 갈래, c 지역)."""
     def item(kind, i, p):
         h = []
         for m in months:
             past = hist[m].get(code, {}).get(kind)
             h.append(None if past is None else past.index(p[0]) + 1 if p[0] in past else 0)
-        d = dict(i=p[0], n=p[1], t=p[2], r=i + 1, h=h)
+        d = dict(i=p[0], n=p[1], t=p[2], r=i + 1, h=h, **extra.get(p[0], {}))
         if links.get(p[0]):
-            d["l"] = links[p[0]]
+            d["l"] = [x[0] for x in links[p[0]]]
         return d
-    return dict(v=SCHEMA, c=code, ym=ym, m=months, k={k: [item(k, i, p) for i, p in enumerate(table[k])] for k in KINDS})
+    here = {p[0] for k in KINDS for p in table[k]}
+    others = {x[0]: dict(n=x[1], k=x[2], t=x[3], c=x[4], **extra.get(x[0], {}))
+              for k in KINDS for p in table[k] for x in links.get(p[0], []) if x[0] not in here}
+    return dict(v=SCHEMA, c=code, ym=ym, m=months, o=others,
+                k={k: [item(k, i, p) for i, p in enumerate(table[k])] for k in KINDS})
+
+
+def feed(files):
+    """첫 화면용. covers: 지역마다 대표 사진, hot: 지난달보다 크게 오른 곳(갈래마다, 한 지역에 하나)."""
+    covers, hot = {}, {k: [] for k in KINDS}
+    for f in files:
+        cover = next((p for p in f["k"]["spot"][:15] if "p" in p), None)
+        if cover:
+            covers[f["c"]] = dict(n=cover["n"], p=cover["p"])
+        for kind in KINDS:
+            rises = []
+            for p in f["k"][kind][:5]:
+                before = p["h"][-2] if len(p["h"]) > 1 else None
+                if "p" in p and before and before >= p["r"] + 3:
+                    rises.append((math.log(before / p["r"]), dict(c=f["c"], i=p["i"], n=p["n"], t=p["t"], r=p["r"], b=before, p=p["p"])))
+            if rises:
+                hot[kind].append(max(rises, key=lambda x: x[0]))
+    return dict(covers=covers, hot={k: [x[1] for x in sorted(v, key=lambda x: -x[0])[:15]] for k, v in hot.items()})
 
 
 def validate(ranks, prev):
@@ -268,7 +311,7 @@ def newest_month(codes):
     """매월 8일쯤 지난달 자료가 나온다. 가장 새 달을 찾는다."""
     today = datetime.date.today()
     for ym in reversed(months_back(f"{today.year}{today.month:02d}", 4)[:-1]):
-        if fetch_page(HUB, ym, codes[0], 1)[0]:
+        if fetch_page(HUB, 1, baseYm=ym, areaCd=codes[0][:2], signguCd=codes[0])[0]:
             return ym
     raise RuntimeError("최근 석 달 자료가 없다")
 
@@ -291,8 +334,14 @@ def build(ym):
     # 빠진 달도 자리를 비워 두고 넣는다. 앱이 바로 앞 칸을 '지난달' 로 읽는다.
     months = [m for m in months_back(ym, MONTHS) if not past or m >= past[0]] if past else [ym]
     hist = {m: load_history(m) or {} for m in months}
-    for code in codes:
-        write_json(ROOT / "v1" / "r" / f"{code}.json", region_file(code, ym, ranks[code], months, hist, links))
+    kor = cached(ROOT / "raw" / ym / "kor.json", lambda: fetch_rows(KOR, arrange="A"))
+    coords = json.loads(COORDS.read_text())
+    extra = enrich(ranks, hub, kor, coords, ROOT / "raw" / "shops.zip")
+    COORDS.write_text(json.dumps(coords, separators=(",", ":"), sort_keys=True))
+    files = [region_file(c, ym, ranks[c], months, hist, links, extra) for c in codes]
+    for f in files:
+        write_json(ROOT / "v1" / "r" / f"{f['c']}.json", f)
+    write_json(ROOT / "v1" / "feed.json", dict(v=SCHEMA, ym=ym, **feed(files)))
     write_json(ROOT / "v1" / "regions.json", [{k: r[k] for k in "can"} for r in regions])
     write_json(ROOT / "v1" / "version.json", dict(v=SCHEMA, ym=ym))  # 항상 마지막
     status(f"{ym} {len(codes)}개 지역", True, empty=empty, unknown_regions=sorted(known - set(codes)))

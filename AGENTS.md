@@ -13,4 +13,7 @@
 - `status.json` 의 `unknown_regions` 에 코드가 나오면 행정구역이 바뀐 것이다. `regions.json` 을 고치고 앱의 `assets/data/regions.json` 도 맞춘다.
 - 2026년 7월에 광주·전남이 합쳐져 코드가 12번대로 바뀌었다. `regions.json` 의 `old` 가 그 전 코드다(원천은 7월 자료부터 새 코드만 준다). 인천 네 구·화성 네 구는 쪼개진 것이라 옛 기록을 잇지 않는다.
 - 채워 둔 지난 달: 202610(전부), 202609(관광지·숙소만). 더 채우려면 하루 두세 달씩 나눠서.
+- 좌표·사진은 `scripts/enrich.py`. 맛집·카페 좌표는 상가 파일(data.go.kr 15083033, 분기마다 1·4·7·10월 말, 로그인 없이 받음, 350MB)을 `raw/shops.zip` 으로 두고 `--month <최근 달>` 을 로컬에서 돌리면 `coords.json` 에 쌓인다. Actions 에는 이 파일이 없어 새로 순위에 든 가게는 다음 분기까지 지도에 안 찍힐 수 있다.
+- 사진 유형 3(변경 금지)은 앱에서 자르거나 글씨를 얹지 않는다. 유형을 모르는 사진은 넣지 않는다.
+- 파일 칸의 뜻은 `region_file` 주석.
 - 테스트: `../parking-data/.venv/bin/pytest -q`. 지난 달 채우기: `python scripts/build_data.py --backfill 202510 --hub-only`

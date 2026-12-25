@@ -39,7 +39,7 @@ def test_이름을_읽기_좋게_다듬는다():
 
 def test_함께_간_곳은_갈래마다_다섯까지():
     out = b.links_of({"51210": [rel("해변", i, f"집{i}") for i in range(9, 0, -1)]})
-    assert [l[0] for l in out[b.short("해변" + "-" * 20)]] == ["집1", "집2", "집3", "집4", "집5"]
+    assert [l[1] for l in out[b.short("해변" + "-" * 20)]] == ["집1", "집2", "집3", "집4", "집5"]
 
 
 def test_지난_달은_해를_넘겨_센다():
@@ -49,9 +49,12 @@ def test_지난_달은_해를_넘겨_센다():
 def test_달별_순위에서_모름과_순위_밖을_가른다():
     t = {"spot": [("a", "해변", "바다")], "food": [("f", "국밥", "한식")], "cafe": [], "stay": []}
     hist = {"202610": {"51210": {"spot": ["z", "a"]}}, "202611": {"51210": {"spot": ["a"], "food": ["f"]}}}
-    d = b.region_file("51210", "202611", t, ["202610", "202611"], hist, {})
+    links = {"a": [["f", "국밥", "food", "한식", "51210"], ["q", "낙산사", "spot", "절", "51830"]]}
+    d = b.region_file("51210", "202611", t, ["202610", "202611"], hist, links, {"q": {"y": 38.1, "x": 128.6}})
     assert d["k"]["spot"][0]["h"] == [2, 1]
     assert d["k"]["food"][0]["h"] == [None, 1]
+    assert d["k"]["spot"][0]["l"] == ["f", "q"]
+    assert d["o"] == {"q": {"n": "낙산사", "k": "spot", "t": "절", "c": "51830", "y": 38.1, "x": 128.6}}
 
 
 def test_비거나_크게_줄면_막는다():
@@ -78,3 +81,17 @@ def test_자료가_없던_지역은_지난달_기록에_넣지_않는다(monkeyp
     full = {"spot": [("a", "x", "")], "food": [], "cafe": [], "stay": []}
     b.save_history("202606", {"1": full, "2": {**full, "spot": []}})
     assert list(b.load_history("202606")) == ["1"]
+
+
+def test_첫_화면에는_크게_오르고_사진_있는_곳을_지역마다_하나씩():
+    def p(i, r, before, photo=True):
+        return dict(i=i, n=i, t="", r=r, h=[before, r], **({"p": ["a.jpg", 1]} if photo else {}))
+    k = {"spot": [p("가", 1, 1), p("나", 2, 9), p("다", 3, 40), p("라", 4, 90, photo=False)], "food": [], "cafe": [], "stay": []}
+    f = b.feed([dict(c="51210", k=k)])
+    assert f["covers"]["51210"]["n"] == "가"
+    assert [(x["n"], x["b"]) for x in f["hot"]["spot"]] == [("다", 40)]
+
+
+def test_문_닫은_곳은_뺀다():
+    r = b.rank_month({"51210": [hub(1, "스위스호텔 (영업종료)", "숙박", "숙박"), hub(2, "해변")]}, {})
+    assert r["51210"]["stay"] == [] and len(r["51210"]["spot"]) == 1
