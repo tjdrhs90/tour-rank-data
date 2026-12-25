@@ -1,0 +1,44 @@
+name: 주간 붐빔 예측 갱신
+
+on:
+  schedule:
+    - cron: "30 1 4,11,18,25 * *"   # 이레마다 10:30 KST. 예측이 30일치라 한두 번 걸러도 앱에는 두 주가 남는다
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update   # 월간 갱신과 동시에 커밋하지 않게 같은 줄에 선다
+  cancel-in-progress: false
+
+jobs:
+  crowd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main   # 줄을 서는 동안 월간 갱신이 올린 것까지 받는다
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: 테스트
+        run: |
+          pip install -q pytest
+          pytest -q
+      - name: 수집·출력
+        run: python scripts/crowd.py
+        env:
+          DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
+      - name: 커밋
+        run: |
+          git config user.name "tour-rank-data-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A v1/crowd
+          if git diff --cached --quiet; then
+            echo "변경 없음"
+          else
+            git commit -q -m "붐빔 예측 갱신 $(date -u +%F)"
+            git push
+          fi
