@@ -2,7 +2,7 @@ name: 월간 순위 갱신
 
 on:
   schedule:
-    - cron: "0 0 10 * *"   # 매월 10일 09:00 KST (원천은 8일쯤 갱신)
+    - cron: "0 0 9-20 * *"   # 매월 9~20일 09:00 KST. 원천은 8일쯤 갱신되고, 이미 낸 달이면 바로 끝난다
   workflow_dispatch: {}
 
 permissions:
@@ -36,7 +36,7 @@ jobs:
         run: |
           git config user.name "tour-rank-data-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A v1 history status.json
+          git add -A v1 history coords.json status.json
           if git diff --cached --quiet; then
             echo "변경 없음"
           else

@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -95,3 +96,33 @@ def test_첫_화면에는_크게_오르고_사진_있는_곳을_지역마다_하
 def test_문_닫은_곳은_뺀다():
     r = b.rank_month({"51210": [hub(1, "스위스호텔 (영업종료)", "숙박", "숙박"), hub(2, "해변")]}, {})
     assert r["51210"]["stay"] == [] and len(r["51210"]["spot"]) == 1
+
+
+def test_한_지역만_응답이_비어도_막는다():
+    prev = {c: {"spot": list(range(9)), "food": list(range(9))} for c in "가나"}
+    full = {c: [1] for c in "가나"}
+    assert b.went_blank(full, full, prev) == []
+    assert "가" in b.went_blank(full, {**full, "가": []}, prev)[0]
+
+
+def _site(tmp_path, monkeypatch, ym, months):
+    monkeypatch.setattr(b, "ROOT", tmp_path)
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "history").mkdir()
+    (tmp_path / "v1" / "version.json").write_text(json.dumps(dict(v=1, ym=ym)))
+    for m in months:
+        (tmp_path / "history" / f"{m}.json.gz").write_bytes(b"")
+    monkeypatch.setattr(b, "load_regions", lambda: [dict(c="1", a="", n="")])
+    monkeypatch.setattr(b, "fetch_all", lambda *a: (_ for _ in ()).throw(AssertionError("받으면 안 된다")))
+
+
+def test_이미_낸_달이면_끝내고_지난달이_비면_그것부터_채운다(tmp_path, monkeypatch):
+    _site(tmp_path, monkeypatch, "202611", ["202611"])
+    monkeypatch.setattr(b, "newest_month", lambda codes: "202611")
+    assert b.build(None) == 0
+    filled = []
+    monkeypatch.setattr(b, "backfill", lambda months, svcs: filled.extend(months))
+    monkeypatch.setattr(b, "newest_month", lambda codes: "202701")
+    assert b.build(None) == 0
+    assert filled == ["202612"]
+    assert json.loads((tmp_path / "v1" / "version.json").read_text())["ym"] == "202611"

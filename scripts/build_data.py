@@ -235,7 +235,7 @@ def load_history(ym):
     return json.loads(gzip.decompress(p.read_bytes())) if p.exists() else None
 
 
-def region_file(code, ym, table, months, hist, links, extra):
+def region_file(code, ym, table, months, hist, links, extra, rev=0):
     """i id, n 이름, t 종류, r 순위, h 달별 순위, y·x 좌표, p [사진, 공공누리 유형], l 함께 간 곳 id.
     함께 간 곳 가운데 이 파일 순위에 없는 곳은 o 에 따로 적는다(k 갈래, c 지역)."""
     def item(kind, i, p):
@@ -250,7 +250,7 @@ def region_file(code, ym, table, months, hist, links, extra):
     here = {p[0] for k in KINDS for p in table[k]}
     others = {x[0]: dict(n=x[1], k=x[2], t=x[3], c=x[4], **extra.get(x[0], {}))
               for k in KINDS for p in table[k] for x in links.get(p[0], []) if x[0] not in here}
-    return dict(v=SCHEMA, c=code, ym=ym, m=months, o=others,
+    return dict(v=SCHEMA, c=code, ym=ym, rev=rev, m=months, o=others,
                 k={k: [item(k, i, p) for i, p in enumerate(table[k])] for k in KINDS})
 
 
@@ -270,6 +270,13 @@ def feed(files):
             if rises:
                 hot[kind].append(max(rises, key=lambda x: x[0]))
     return dict(covers=covers, hot={k: [x[1] for x in sorted(v, key=lambda x: -x[0])[:15]] for k, v in hot.items()})
+
+
+def went_blank(hub, rel, prev):
+    """지난달에 있던 지역인데 원천 응답이 통째로 빈 곳. 한 곳이라도 있으면 멀쩡한 순위를 덮어쓰게 된다.
+    순위가 0이 된 것만으로는 못 가린다: 섬은 겨울에 맛집·카페가 정말로 다 빠진다."""
+    return [f"{name} 응답이 빈 지역 {len(c)}곳: {c[:10]}" for name, got, kind in (("중심", hub, "spot"), ("연관", rel, "food"))
+            if (c := [c for c, t in prev.items() if len(t.get(kind) or []) >= 5 and not got.get(c)])]
 
 
 def validate(ranks, prev):
@@ -311,21 +318,45 @@ def newest_month(codes):
     """매월 8일쯤 지난달 자료가 나온다. 가장 새 달을 찾는다."""
     today = datetime.date.today()
     for ym in reversed(months_back(f"{today.year}{today.month:02d}", 4)[:-1]):
-        if fetch_page(HUB, 1, baseYm=ym, areaCd=codes[0][:2], signguCd=codes[0])[0]:
+        # 두 자료가 다 나와야 새 달이다. 하나만 먼저 나온 날은 기다린다.
+        if all(fetch_page(svc, 1, baseYm=ym, areaCd=codes[0][:2], signguCd=codes[0])[0] for svc in (HUB, REL)):
             return ym
     raise RuntimeError("최근 석 달 자료가 없다")
+
+
+def old_photos():
+    """사진 자료를 못 받은 달에는 지난번에 붙인 사진을 이어 쓴다."""
+    out = {}
+    for f in (ROOT / "v1" / "r").glob("*.json"):
+        d = json.loads(f.read_text())
+        for i, p in [(p["i"], p) for k in d["k"].values() for p in k] + list(d["o"].items()):
+            if "p" in p:
+                out[i] = p["p"]
+    return out
 
 
 def build(ym):
     regions = load_regions()
     codes = [r["c"] for r in regions]
-    ym = ym or newest_month(codes)
+    if not ym:  # 정해진 날마다 돈다. 이미 낸 달이면 할 일이 없다.
+        ym = newest_month(codes)
+        if ym <= json.loads((ROOT / "v1" / "version.json").read_text())["ym"]:
+            print(f"{ym} 은 이미 냈다")
+            return 0
+        last = months_back(ym, 2)[0]
+        if not history_path(last).exists():
+            # 지난달이 비면 오르내림과 '뜨는 곳' 이 다 사라진다. 하루 한도 때문에 오늘은 이것만 채우고 새 달은 다음 날 낸다.
+            backfill([last], [HUB, REL])
+            status(f"빠진 {last} 을 채움. {ym} 은 다음 실행에서", True)
+            return 0
     PACE[HUB], PACE[REL]  # 두 갈래에서 동시에 만들지 않게 미리 만든다
     with ThreadPoolExecutor(2) as ex:
         hub, rel = ex.map(lambda s: fetch_all(s, ym, regions), (HUB, REL))
     ranks, links = rank_month(hub, rel), links_of(rel)
     past = [m for m in months_back(ym, MONTHS)[:-1] if history_path(m).exists()]
-    problems, empty = validate(ranks, load_history(past[-1]) if past else None)
+    prev = load_history(past[-1]) if past else None
+    problems, empty = validate(ranks, prev)
+    problems += went_blank(hub, rel, prev or {})
     if problems:
         status("; ".join(problems), False)
         return 1
@@ -334,16 +365,26 @@ def build(ym):
     # 빠진 달도 자리를 비워 두고 넣는다. 앱이 바로 앞 칸을 '지난달' 로 읽는다.
     months = [m for m in months_back(ym, MONTHS) if not past or m >= past[0]] if past else [ym]
     hist = {m: load_history(m) or {} for m in months}
-    kor = cached(ROOT / "raw" / ym / "kor.json", lambda: fetch_rows(KOR, arrange="A"))
+    try:
+        kor, photos = cached(ROOT / "raw" / ym / "kor.json", lambda: fetch_rows(KOR, arrange="A")), {}
+    except (Quota, RuntimeError) as e:
+        print(f"사진 자료를 못 받아 지난번 것을 쓴다: {e}")
+        kor, photos = [], old_photos()
     coords = json.loads(COORDS.read_text())
     extra = enrich(ranks, hub, kor, coords, ROOT / "raw" / "shops.zip")
+    for i, p in photos.items():
+        if i in extra:
+            extra[i]["p"] = p
     COORDS.write_text(json.dumps(coords, separators=(",", ":"), sort_keys=True))
-    files = [region_file(c, ym, ranks[c], months, hist, links, extra) for c in codes]
+    # 같은 달을 고쳐 낼 때도 이미 받은 앱이 다시 받게 하는 발행 번호
+    rev = int(datetime.datetime.now(datetime.timezone.utc).strftime("%y%m%d%H%M"))
+    files = [region_file(c, ym, ranks[c], months, hist, links, extra, rev) for c in codes]
     for f in files:
         write_json(ROOT / "v1" / "r" / f"{f['c']}.json", f)
-    write_json(ROOT / "v1" / "feed.json", dict(v=SCHEMA, ym=ym, **feed(files)))
-    write_json(ROOT / "v1" / "regions.json", [{k: r[k] for k in "can"} for r in regions])
-    write_json(ROOT / "v1" / "version.json", dict(v=SCHEMA, ym=ym))  # 항상 마지막
+    names = [{k: r[k] for k in "can"} for r in regions]
+    write_json(ROOT / "v1" / "feed.json", dict(v=SCHEMA, ym=ym, rev=rev, regions=names, **feed(files)))
+    write_json(ROOT / "v1" / "regions.json", names)
+    write_json(ROOT / "v1" / "version.json", dict(v=SCHEMA, ym=ym, rev=rev))  # 항상 마지막
     status(f"{ym} {len(codes)}개 지역", True, empty=empty, unknown_regions=sorted(known - set(codes)))
     return 0
 
