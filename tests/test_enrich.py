@@ -55,3 +55,20 @@ def test_이름이_조금_다른_관광지와_전통시장():
     assert not e.alike("월계어린이공원", "하계어린이공원")
     assert not e.alike("와글아이 의정부점", "미륵암(의정부)")
     assert not e.alike("원주소금산출렁다리", "원주 소금산 울렁다리")
+
+
+def test_큰_곳_안의_딴_시설_사진은_쓰지_않는다():
+    for name, title in (("전주한옥마을", "전주한옥마을 도서관"), ("수원월드컵경기장", "수원 월드컵경기장 축구박물관"),
+                        ("감천문화마을", "감천문화마을 어린왕자 전시관"), ("스타필드 고양", "슈팅볼링클럽 스타필드고양점"),
+                        ("롯데몰 은평점", "볼베어파크 롯데몰 은평점"), ("구로시장", "남구로시장"), ("중앙시장", "목포 신중앙시장")):
+        assert not e.same_place(name, title) and not e.alike(name, title), name
+    for name, title in (("용문사", "양평 용문사 은행나무"), ("오죽헌", "강릉 오죽헌·시립박물관"), ("중앙시장", "동두천 중앙시장"),
+                        ("설악산", "설악산 대청봉"), ("국립청도박물관", "청도박물관"), ("서오릉", "고양 서오릉 [유네스코 세계유산]")):
+        assert e.same_place(name, title), name
+
+
+def test_같은_상호의_지점이_둘이면_상호만으로_찍지_않는다(tmp_path):
+    f = finder(("모이핀", HERE), ("모이핀 스카이점", FAR))
+    assert f.find("모이핀 오션점", branches=True) is None
+    assert f.find("모이핀 스카이점", branches=True) == FAR
+    assert f.find("모이핀 오션점") == HERE

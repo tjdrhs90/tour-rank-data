@@ -7,7 +7,7 @@ import build_data as b
 
 
 def hub(rank, name, big="관광지", mid="자연관광", cd=None):
-    return dict(hubTatsCd=(cd or name) + "-" * 20, hubTatsNm=name, hubCtgryLclsNm=big, hubCtgryMclsNm=mid, hubRank=str(rank))
+    return dict(hubTatsCd=(cd or name) + "-" * 20, hubTatsNm=name, hubCtgryLclsNm=big, hubCtgryMclsNm=mid, hubRank=str(rank), mapX="128.5", mapY="38.2")
 
 
 def rel(src, rank, name, big="음식", small="한식", region="51210"):
@@ -126,3 +126,22 @@ def test_이미_낸_달이면_끝내고_지난달이_비면_그것부터_채운�
     assert b.build(None) == 0
     assert filled == ["202612"]
     assert json.loads((tmp_path / "v1" / "version.json").read_text())["ym"] == "202611"
+
+
+def test_문을_안_연_곳과_골프장은_빼고_멀쩡한_이름은_남긴다():
+    for n in ("롯데리조트 강동 건축중(2027년06월 완공예정)", "고성공룡박물관 휴관중(2027년01월 개관예정)", "더플라자호텔 (영업중단)",
+              "베어스타운스키장/휴업", "남양주종합촬영소 휴관", "진해명동마리나항만 공사중", "옛지수초등학교 폐교"):
+        assert b.closed(n), n
+    for n in ("휴관광펜션", "임시수도기념관", "서천특화시장 임시시장", "해돋이전망대", "공중전화박물관"):
+        assert not b.closed(n), n
+    for n in ("고창CC", "캐슬렉스서울GC", "의성위천파크골프장", "더시에나서울컨트리클럽", "골프존카운티 천안", "클럽72CC 바다코스", "수서골프앤리조트", "금왕임시정류소", "플라자CC/용인", "렛츠런CCC/일산지점"):
+        assert b.not_trip(n, "레저"), n
+    for n in ("CGV 강남", "KCC웰츠타워", "골프박물관", "스타필드 하남"):
+        assert not b.not_trip(n, "문화"), n
+
+
+def test_한_곳이_여러_줄이면_앞_순위로_합친다():
+    at, far = (35.9, 127.7), (36.0, 127.8)
+    rows = [(("1", "무주덕유산리조트 가족호텔 개나리동", "콘도·리조트"), at), (("2", "해바라기동 무주덕유산리조트 가족호텔", "콘도·리조트"), at),
+            (("3", "타임빌라스 수원", "쇼핑"), at), (("4", "타임빌라스 수원", "쇼핑"), at), (("5", "중앙공원", "공원"), at), (("6", "중앙공원", "공원"), far)]
+    assert [p[0] for p in b.merged(rows, stay=True)] == ["1", "3", "5", "6"]

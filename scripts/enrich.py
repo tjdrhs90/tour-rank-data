@@ -33,6 +33,12 @@ def stem(s):
     return TAIL.sub("", s)
 
 
+def brand(name):
+    """'모이핀 오션점' → '모이핀'"""
+    words = name.split()
+    return norm(" ".join(words[:-1]) if len(words) > 1 and words[-1].endswith(("점", "관")) else name)
+
+
 def meters(a, b):
     return math.hypot((a[0] - b[0]) * 111000, (a[1] - b[1]) * 88800)
 
@@ -59,7 +65,8 @@ class Finder:
         if len(n) >= 2 and point[0] > 30:
             self.names[n].append(point)
 
-    def find(self, name):
+    def find(self, name, branches=False):
+        """[branches] 이 지역 순위에 같은 상호의 다른 지점도 있다. 상호만 같은 자리는 어느 지점인지 모른다."""
         n = norm(name)
         if hit := one_spot(self.names.get(n)):
             return hit
@@ -68,12 +75,12 @@ class Finder:
         if hit := one_spot(same):
             return hit
         words = name.split()
-        if len(words) > 1 and words[-1].endswith(("점", "관")) and not CHAIN.search(n):
+        if len(words) > 1 and words[-1].endswith(("점", "관")) and not branches and not CHAIN.search(n):
             head = norm(" ".join(words[:-1]))  # '청초수물회 속초본점' → '청초수물회'
             if len(head) >= 3 and (hit := one_spot([p for k, ps in self.names.items() if k == head or stem(k) == head for p in ps])):
                 return hit
         if len(s) >= 4:
-            near = [p for k, ps in self.names.items() if s in k or (len(k) >= 5 and k in n) for p in ps]
+            near = [p for k, ps in self.names.items() if s in k or (len(k) >= 5 and k in n and not branches) for p in ps]
             return one_spot(near)
         return None
 
@@ -95,9 +102,30 @@ def spot_name(s):
     return s
 
 
-def same_place(a, b):
-    a, b = stem(norm(a)), stem(norm(b))
-    return a == b or (min(len(a), len(b)) >= 2 and (a in b or b in a))
+# 관광정보 제목이 순위 이름보다 길 때, 그 안의 딴 시설을 찍은 사진인 경우
+INSIDE = re.compile(r"(도서관|박물관|전시관|아이스링크|찜질방|야영장|캠핑장|체험장|동물원|모노레일|수련원|터미널|뮤지엄|자료실|온천|스파|썰매장|서핑|역|거리|골목)$")
+MALL = re.compile(r"스타필드|롯데몰|아울렛|백화점|아이파크몰|타임스퀘어|프리미엄|쇼핑몰")
+
+
+def other_market(a, b):
+    """구로시장과 남구로시장, 중앙시장과 목포신중앙시장은 다른 곳이다."""
+    return a.endswith("시장") and b.endswith(a) and (len(b) - len(a) == 1 or b[: -len(a)].endswith("신"))
+
+
+def same_place(name, title):
+    a, b = stem(norm(name)), stem(norm(title))
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 2 or not (a in b or b in a):
+        return False
+    if b in a or re.search(r"[·&/＆]", title):  # '오죽헌·시립박물관' 은 두 곳을 함께 적은 제목
+        return True
+    before, after = b.split(a, 1)
+    if MALL.search(name):  # '볼베어파크 롯데몰 은평점' 은 입점한 가게
+        return False
+    if other_market(a, b):
+        return False
+    return not INSIDE.search(after)
 
 
 def alike(name, title):
@@ -109,6 +137,8 @@ def alike(name, title):
 
     def close(b):
         if min(len(a), len(b)) < 3 or re.findall(r"\d+", a) != re.findall(r"\d+", b) or ("어린이" in a) != ("어린이" in b):
+            return False
+        if other_market(a, b) or other_market(b, a):
             return False
         short, long = sorted((a, b), key=len)
         rest = iter(long)
@@ -185,11 +215,15 @@ def enrich(ranks, hub, kor, coords, shops_path=None):
         for r in rows:
             out[r["hubTatsCd"][:12]] = {"y": round(float(r["mapY"]), 5), "x": round(float(r["mapX"]), 5)}
     for code, table in ranks.items():
+        brands = collections.Counter(brand(p[1]) for k in ("food", "cafe") for p in table[k])
         for kind in ("food", "cafe"):
             for i, name, _ in table[kind]:
                 if i in out:
                     continue
-                at = kor_finders[code].find(name) or finders[code].find(name)
+                many = brands[brand(name)] > 1
+                at = kor_finders[code].find(name, many) or finders[code].find(name, many)
+                if many and not at and finders:  # 상가 파일이 있을 때만 예전에 잘못 찾은 것을 지울 수 있다
+                    coords.pop(i, None)
                 if at:
                     coords[i] = [round(at[0], 5), round(at[1], 5)]
                 if i in coords:

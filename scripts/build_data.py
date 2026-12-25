@@ -23,7 +23,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from enrich import enrich
+from enrich import enrich, meters
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = 1  # 앱 lib/data/models.dart RegionRank.schema 와 같이 올린다
@@ -139,7 +139,31 @@ def fetch_all(svc, ym, regions):
 
 
 def closed(name):
-    return bool(re.search(r"영업종료|폐업|폐점", name))
+    """원천은 '롯데리조트 강동 건축중(2027년06월 완공예정)' 처럼 이름 뒤에 상태를 붙인다.
+    '휴관광펜션'·'임시수도기념관'·'임시시장' 은 멀쩡한 이름이라 낱말 앞뒤를 본다."""
+    return bool(re.search(r"영업종료|영업중단|폐업|폐점|(건축|공사|휴관|휴업|휴장|철거)중|\s(휴관|휴업|휴장|폐교|폐관)($|[\s(])", clean(name)))
+
+
+GOLF = re.compile(r"(CC|GC|C\.C|컨트리클럽|골프장|골프클럽|골프리조트|골프앤리조트)($|[\s(])|골프존카운티|파크골프", re.I)
+BETTING = re.compile(r"렛츠런CCC|장외발매|스피드존|경륜.*지점")
+
+
+def not_trip(name, kind):
+    """놀러 갈 곳을 고르는 순위라 골프장·대형마트·교통시설·마권 장외발매소는 뺀다. 골프장이 1~3위를 다 차지하는 군도 있다."""
+    name = clean(name)
+    return kind in ("교통시설", "대형마트") or bool(GOLF.search(name) or BETTING.search(name) or re.search(r"(터미널|정류소|정류장)$", name) and "케이블카" not in name)
+
+
+def merged(rows, stay=False):
+    """한 곳이 여러 줄로 나온 것을 앞 순위 하나로 합친다: 이름이 같고 가까운 것, 한 호텔의 동별 이름."""
+    out, seen = [], collections.defaultdict(list)
+    for p, at in rows:
+        key = re.sub(r"\s\S+동$|^\S+동\s", "", p[1]) if stay else p[1]
+        if any(meters(at, x) < 500 for x in seen[key]):
+            continue
+        seen[key].append(at)
+        out.append(p)
+    return out
 
 
 def clean(name):
@@ -186,10 +210,13 @@ def rank_month(hub, rel):
         for r in sorted(rows, key=lambda r: int(r["hubRank"])):
             cd = r["hubTatsCd"]
             t = small.get(cd, r["hubCtgryMclsNm"])
-            if closed(r["hubTatsNm"]) or t == "교통시설" or re.search(r"(터미널|역)$", r["hubTatsNm"]) and r["hubCtgryMclsNm"] == "기타관광":
+            if closed(r["hubTatsNm"]) or r["hubTatsNm"].endswith("역") and r["hubCtgryMclsNm"] == "기타관광":
                 continue
             kind = "stay" if r["hubCtgryLclsNm"] == "숙박" else "spot"
-            table[kind].append((short(cd), clean(r["hubTatsNm"]), label(t)))
+            if kind == "spot" and not_trip(r["hubTatsNm"], t):
+                continue
+            table[kind].append(((short(cd), clean(r["hubTatsNm"]), label(t)), (float(r["mapY"]), float(r["mapX"]))))
+        table = {k: merged(v, k == "stay") for k, v in table.items()}
         for kind in ("food", "cafe"):
             s = {cd: v for cd, v in score[(code, kind)].items() if sources[cd] >= MIN_SOURCES}
             table[kind] = [info[cd] for cd in sorted(s, key=lambda cd: (-s[cd], cd))]
@@ -204,7 +231,7 @@ def links_of(rel):
     for rows in rel.values():
         for r in sorted(rows, key=lambda r: int(r["rlteRank"])):
             kind, src = rel_kind(r), short(r["tAtsCd"])
-            if r["rlteCtgrySclsNm"] == "교통시설" or closed(r["rlteTatsNm"]) or count[src, kind] >= LINKS_PER_KIND:
+            if closed(r["rlteTatsNm"]) or kind == "spot" and not_trip(r["rlteTatsNm"], r["rlteCtgrySclsNm"]) or count[src, kind] >= LINKS_PER_KIND:
                 continue
             count[src, kind] += 1
             out[src].append([short(r["rlteTatsCd"]), clean(r["rlteTatsNm"]), kind, label(r["rlteCtgrySclsNm"]), r["rlteSignguCd"]])
@@ -258,7 +285,9 @@ def feed(files):
     """첫 화면용. covers: 지역마다 대표 사진, hot: 지난달보다 크게 오른 곳(갈래마다, 한 지역에 하나)."""
     covers, hot = {}, {k: [] for k in KINDS}
     for f in files:
-        cover = next((p for p in f["k"]["spot"][:15] if "p" in p), None)
+        shown = [p for p in f["k"]["spot"][:15] if "p" in p]
+        # 도시는 1위가 백화점인 곳이 많다. 여행지 사진이 있으면 그것을 먼저 쓴다.
+        cover = next((p for p in shown if p["t"] != "쇼핑"), shown[0] if shown else None)
         if cover:
             covers[f["c"]] = dict(n=cover["n"], p=cover["p"])
         for kind in KINDS:
@@ -366,15 +395,18 @@ def build(ym):
     months = [m for m in months_back(ym, MONTHS) if not past or m >= past[0]] if past else [ym]
     hist = {m: load_history(m) or {} for m in months}
     try:
-        kor, photos = cached(ROOT / "raw" / ym / "kor.json", lambda: fetch_rows(KOR, arrange="A")), {}
+        kor = cached(ROOT / "raw" / ym / "kor.json", lambda: fetch_rows(KOR, arrange="A"))
     except (Quota, RuntimeError) as e:
         print(f"사진 자료를 못 받아 지난번 것을 쓴다: {e}")
-        kor, photos = [], old_photos()
+        kor = []
     coords = json.loads(COORDS.read_text())
     extra = enrich(ranks, hub, kor, coords, ROOT / "raw" / "shops.zip")
-    for i, p in photos.items():
-        if i in extra:
-            extra[i]["p"] = p
+    before = old_photos()
+    if sum("p" in x for x in extra.values()) < len(before) * 0.7:  # 오류 없이 0건이나 주소 빈 자료가 오는 날도 있다
+        print("사진이 크게 줄어 지난번 것을 쓴다")
+        for i, p in before.items():
+            if i in extra:
+                extra[i]["p"] = p
     COORDS.write_text(json.dumps(coords, separators=(",", ":"), sort_keys=True))
     # 같은 달을 고쳐 낼 때도 이미 받은 앱이 다시 받게 하는 발행 번호
     rev = int(datetime.datetime.now(datetime.timezone.utc).strftime("%y%m%d%H%M"))
