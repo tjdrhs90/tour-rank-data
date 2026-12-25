@@ -1,0 +1,326 @@
+"""한국관광공사 API 두 개를 모아 지역별 순위 JSON 을 만든다.
+
+- 관광지·숙소: 「기초지자체 중심 관광지 정보」 순위에서 숙박과 교통시설을 갈라 다시 매긴다.
+- 맛집·카페: 「관광지별 연관 관광지 정보」 에서 그 지역 음식점이 나온 횟수와 앞뒤 순서로 계산한다.
+
+받은 원본은 raw/ 에 두고(커밋 안 함) 끊기면 이어 받는다. 달마다의 순서는 history/ 에 남긴다.
+인증키는 환경 변수 DATA_GO_KR_KEY 에서만 읽고, 요청 주소는 로그에 찍지 않는다.
+"""
+import argparse
+import collections
+import datetime
+import gzip
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCHEMA = 1  # 앱 lib/data/models.dart RegionRank.schema 와 같이 올린다
+HUB, REL = "LocgoHubTarService1", "TarRlteTarService1"
+KINDS = ("spot", "food", "cafe", "stay")
+LIMIT = {"spot": 100, "food": 50, "cafe": 30, "stay": 50}
+MONTHS = 13
+LINKS_PER_KIND = 5
+REORG = "202607"  # 전남광주통합특별시 출범. 이 달부터 새 시군구 코드(regions.json c), 전에는 old 로 묻는다
+MIN_SOURCES = 2  # 관광지 한 곳에서만 나온 음식점은 우연일 수 있어 뺀다
+TYPE_LABEL = {
+    "자연경관(하천/해양)": "바다·강·계곡", "자연경관(산)": "산", 
+    "랜드마크관광": "명소", "종교성지": "절·성당", "역사유적지": "유적지", "웰니스관광": "온천·휴양",
+    "육상레저스포츠": "레저", "수상레저스포츠": "물놀이 레저", "기타레저스포츠": "레저", "레저스포츠시설": "레저",
+    "기타관광": "그 밖", "기타문화관광지": "문화", "복합관광시설": "유원지", "카페/찻집": "카페",
+    "전문음식": "전문점", "간이음식": "빵·간식", "외국식": "세계 음식", "음식점기타": "그 밖",
+    "콘도미니엄": "콘도·리조트", "펜션/민박": "펜션·민박", "기타숙박": "그 밖",
+    "자연관광": "자연", "문화관광": "문화", "역사관광": "역사", "레저스포츠": "레저", "체험관광": "체험", "숙박": "숙소",
+    "체험관광기타": "체험", "농/산/어촌체험": "체험", "공예체험": "체험", "자연생태": "자연", "자연관광(산)": "산",
+    "역사유물": "역사", "도시/지역문화관광": "문화", "항공레저스포츠": "레저", "기타쇼핑시설": "쇼핑",
+    "전문매장/상가": "쇼핑", "대형마트": "쇼핑", "면세점": "쇼핑", "쇼핑몰": "쇼핑", "백화점": "쇼핑", "호스텔": "모텔·호스텔",
+    "모텔": "모텔·호스텔", "도시공원": "공원", "자연공원": "자연휴양림", "전시시설": "전시관", "공연시설": "공연·영화",
+}
+
+
+class Quota(Exception):
+    pass
+
+
+class Pace:
+    """서비스마다 요청 사이를 띄운다. 몰아서 물으면 50번쯤에서 막히고 한참 안 풀린다."""
+
+    gap = 0.8
+
+    def __init__(self):
+        self.lock, self.next = threading.Lock(), 0.0
+
+    def wait(self, penalty=0.0):
+        with self.lock:
+            now = time.monotonic()
+            at = max(self.next, now + penalty)
+            self.next = at + self.gap
+        time.sleep(at - now)
+
+
+PACE = collections.defaultdict(Pace)
+
+
+def fetch_page(svc, ym, code, page):
+    q = dict(serviceKey=os.environ["DATA_GO_KR_KEY"], MobileOS="ETC", MobileApp="app", _type="json",
+             numOfRows=1000, pageNo=page, baseYm=ym, areaCd=code[:2], signguCd=code)
+    url = f"https://apis.data.go.kr/B551011/{svc}/areaBasedList1?" + urllib.parse.urlencode(q)
+    err, penalty = "?", 0.0
+    for attempt in range(6):
+        PACE[svc].wait(penalty)
+        try:
+            text = urllib.request.urlopen(url, timeout=60).read().decode()
+            body = json.loads(text)["response"]["body"]
+            items = body["items"]["item"] if body["items"] else []
+            return int(body["totalCount"]), items if isinstance(items, list) else [items]
+        except urllib.error.HTTPError as e:
+            detail = e.read()
+            if b"PER_SECOND" in detail:  # 초당 한도는 잠깐 쉬면 풀린다
+                err, penalty = "초당 한도", 20.0
+            elif b"LIMITED_NUMBER" in detail:
+                raise Quota(svc) from None
+            else:
+                err = f"HTTP {e.code}"
+        except Exception as e:  # 주소에 키가 들어 있어 예외 내용을 찍지 않는다
+            err = type(e).__name__
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"{svc} {ym} {code} p{page}: {err}")
+
+
+def fetch(svc, ym, code):
+    path = ROOT / "raw" / ym / svc / f"{code}.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    total, rows = fetch_page(svc, ym, code, 1)
+    for page in range(2, (total + 999) // 1000 + 1):
+        rows += fetch_page(svc, ym, code, page)[1]
+    if len(rows) != total:
+        raise RuntimeError(f"{svc} {ym} {code}: {len(rows)}/{total}건")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rows, ensure_ascii=False))
+    return rows
+
+
+def load_regions():
+    return json.loads((ROOT / "regions.json").read_text())
+
+
+def fetch_all(svc, ym, regions):
+    """새 시군구 코드 → 행. 개편 전 달은 옛 코드로 받아 새 코드로 바꿔 놓는다."""
+    renamed = {r["old"]: r["c"] for r in regions if "old" in r}
+    asked = [r.get("old", r["c"]) if ym < REORG else r["c"] for r in regions]
+    with ThreadPoolExecutor(5) as ex:
+        rows = list(ex.map(lambda c: fetch(svc, ym, c), asked))
+    for x in (x for part in rows for x in part if "rlteSignguCd" in x):
+        x["rlteSignguCd"] = renamed.get(x["rlteSignguCd"], x["rlteSignguCd"])
+    return {r["c"]: part for r, part in zip(regions, rows)}
+
+
+def clean(name):
+    """'할리스/속초점' → '할리스 속초점', '대청마루/[한식]' → '대청마루'"""
+    name = re.sub(r"\[[^\]]*\]", " ", name).replace("/", " ")
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def short(code):
+    return code[:12]
+
+
+def label(t):
+    return TYPE_LABEL.get(t, t)
+
+
+def rel_kind(row):
+    big, small = row["rlteCtgryLclsNm"], row["rlteCtgrySclsNm"]
+    if big == "숙박":
+        return "stay"
+    if big == "음식":
+        return "cafe" if small == "카페/찻집" else "food"
+    return "spot"
+
+
+def rank_month(hub, rel):
+    """지역 → 갈래 → [(id, 이름, 종류)] 앞 순위부터."""
+    small = {}  # 중심 관광지에는 큰 종류만 있어, 연관 자료의 자세한 종류를 붙인다
+    score = collections.defaultdict(lambda: collections.defaultdict(float))
+    sources = collections.Counter()
+    info = {}
+    for rows in rel.values():
+        for r in rows:
+            small[r["rlteTatsCd"]] = r["rlteCtgrySclsNm"]
+            kind = rel_kind(r)
+            if kind in ("food", "cafe"):
+                key, cd = (r["rlteSignguCd"], kind), r["rlteTatsCd"]
+                score[key][cd] += 1 / (int(r["rlteRank"]) + 4) ** 0.5
+                sources[cd] += 1
+                info[cd] = (short(cd), clean(r["rlteTatsNm"]), label(r["rlteCtgrySclsNm"]))
+    out = {}
+    for code, rows in hub.items():
+        table = {k: [] for k in KINDS}
+        for r in sorted(rows, key=lambda r: int(r["hubRank"])):
+            cd = r["hubTatsCd"]
+            t = small.get(cd, r["hubCtgryMclsNm"])
+            if t == "교통시설" or re.search(r"(터미널|역)$", r["hubTatsNm"]) and r["hubCtgryMclsNm"] == "기타관광":
+                continue
+            kind = "stay" if r["hubCtgryLclsNm"] == "숙박" else "spot"
+            table[kind].append((short(cd), clean(r["hubTatsNm"]), label(t)))
+        for kind in ("food", "cafe"):
+            s = {cd: v for cd, v in score[(code, kind)].items() if sources[cd] >= MIN_SOURCES}
+            table[kind] = [info[cd] for cd in sorted(s, key=lambda cd: (-s[cd], cd))]
+        out[code] = {k: v[:LIMIT[k]] for k, v in table.items()}
+    return out
+
+
+def links_of(rel):
+    out = collections.defaultdict(list)
+    count = collections.Counter()
+    for rows in rel.values():
+        for r in sorted(rows, key=lambda r: int(r["rlteRank"])):
+            kind, src = rel_kind(r), short(r["tAtsCd"])
+            if r["rlteCtgrySclsNm"] == "교통시설" or count[src, kind] >= LINKS_PER_KIND:
+                continue
+            count[src, kind] += 1
+            out[src].append([clean(r["rlteTatsNm"]), kind, label(r["rlteCtgrySclsNm"]), r["rlteSignguCd"]])
+    return out
+
+
+def months_back(ym, n):
+    y, m = int(ym[:4]), int(ym[4:])
+    out = []
+    for _ in range(n):
+        out.append(f"{y}{m:02d}")
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    return out[::-1]
+
+
+def history_path(ym):
+    return ROOT / "history" / f"{ym}.json.gz"
+
+
+def save_history(ym, ranks, kinds=KINDS):
+    data = {c: {k: [p[0] for p in t[k]] for k in kinds} for c, t in ranks.items() if t["spot"]}  # 빈 지역은 모름으로 둔다
+    with open(history_path(ym), "wb") as f:  # mtime 0: 내용이 같으면 파일도 같게
+        f.write(gzip.compress(json.dumps(data, separators=(",", ":")).encode(), mtime=0))
+
+
+def load_history(ym):
+    p = history_path(ym)
+    return json.loads(gzip.decompress(p.read_bytes())) if p.exists() else None
+
+
+def region_file(code, ym, table, months, hist, links):
+    def item(kind, i, p):
+        h = []
+        for m in months:
+            past = hist[m].get(code, {}).get(kind)
+            h.append(None if past is None else past.index(p[0]) + 1 if p[0] in past else 0)
+        d = dict(i=p[0], n=p[1], t=p[2], r=i + 1, h=h)
+        if links.get(p[0]):
+            d["l"] = links[p[0]]
+        return d
+    return dict(v=SCHEMA, c=code, ym=ym, m=months, k={k: [item(k, i, p) for i, p in enumerate(table[k])] for k in KINDS})
+
+
+def validate(ranks, prev):
+    problems = []
+    empty = [c for c, t in ranks.items() if not t["spot"]]
+    if len(empty) > len(ranks) * 0.05:
+        problems.append(f"관광지가 빈 지역 {len(empty)}곳: {empty[:10]}")
+    for kind in KINDS:
+        n = sum(len(t[kind]) for t in ranks.values())
+        if n == 0:
+            problems.append(f"{kind} 가 비었다")
+        if prev:
+            before = sum(len(t.get(kind) or []) for t in prev.values())
+            if before and n < before * 0.7:
+                problems.append(f"{kind} {before} → {n} 로 급감")
+    ids = collections.defaultdict(set)
+    for t in ranks.values():
+        for kind in KINDS:
+            for i, name, _ in t[kind]:
+                ids[i].add(name)
+    clash = [n for n in ids.values() if len(n) > 1]
+    if clash:
+        problems.append(f"같은 id 다른 이름 {len(clash)}건: {clash[:3]}")
+    return problems, empty
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+
+def status(message, ok, **extra):
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    (ROOT / "status.json").write_text(json.dumps(dict(ok=ok, at=now, message=message, **extra), ensure_ascii=False, indent=1) + "\n")
+    print(message)
+
+
+def newest_month(codes):
+    """매월 8일쯤 지난달 자료가 나온다. 가장 새 달을 찾는다."""
+    today = datetime.date.today()
+    for ym in reversed(months_back(f"{today.year}{today.month:02d}", 4)[:-1]):
+        if fetch_page(HUB, ym, codes[0], 1)[0]:
+            return ym
+    raise RuntimeError("최근 석 달 자료가 없다")
+
+
+def build(ym):
+    regions = load_regions()
+    codes = [r["c"] for r in regions]
+    ym = ym or newest_month(codes)
+    PACE[HUB], PACE[REL]  # 두 갈래에서 동시에 만들지 않게 미리 만든다
+    with ThreadPoolExecutor(2) as ex:
+        hub, rel = ex.map(lambda s: fetch_all(s, ym, regions), (HUB, REL))
+    ranks, links = rank_month(hub, rel), links_of(rel)
+    past = [m for m in months_back(ym, MONTHS)[:-1] if history_path(m).exists()]
+    problems, empty = validate(ranks, load_history(past[-1]) if past else None)
+    if problems:
+        status("; ".join(problems), False)
+        return 1
+    known = {r["rlteSignguCd"] for rows in rel.values() for r in rows}
+    save_history(ym, ranks)
+    # 빠진 달도 자리를 비워 두고 넣는다. 앱이 바로 앞 칸을 '지난달' 로 읽는다.
+    months = [m for m in months_back(ym, MONTHS) if not past or m >= past[0]] if past else [ym]
+    hist = {m: load_history(m) or {} for m in months}
+    for code in codes:
+        write_json(ROOT / "v1" / "r" / f"{code}.json", region_file(code, ym, ranks[code], months, hist, links))
+    write_json(ROOT / "v1" / "regions.json", [{k: r[k] for k in "can"} for r in regions])
+    write_json(ROOT / "v1" / "version.json", dict(v=SCHEMA, ym=ym))  # 항상 마지막
+    status(f"{ym} {len(codes)}개 지역", True, empty=empty, unknown_regions=sorted(known - set(codes)))
+    return 0
+
+
+def backfill(months, svcs):
+    """지난 달 순서를 history 에 채운다. 하루 한도에 걸리면 받은 데까지 두고 멈춘다."""
+    regions = load_regions()
+    for ym in months:
+        hub = fetch_all(HUB, ym, regions)
+        rel = fetch_all(REL, ym, regions) if REL in svcs else {}
+        # 연관 자료가 없으면 맛집·카페는 '순위 밖'이 아니라 '모름'이라 아예 적지 않는다.
+        save_history(ym, rank_month(hub, rel), KINDS if rel else ("spot", "stay"))
+        print(ym, "채움", flush=True)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--month")
+    ap.add_argument("--backfill", nargs="*", default=[])
+    ap.add_argument("--hub-only", action="store_true")
+    a = ap.parse_args()
+    try:
+        if a.backfill:
+            backfill(a.backfill, [HUB] if a.hub_only else [HUB, REL])
+        else:
+            sys.exit(build(a.month))
+    except (Quota, RuntimeError) as e:
+        status(f"멈춤: {'하루 한도 ' if isinstance(e, Quota) else ''}{e}", False)
+        sys.exit(1)
