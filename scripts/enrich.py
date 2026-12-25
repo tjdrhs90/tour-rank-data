@@ -84,9 +84,38 @@ def image_of(row):
     return [m[1] + "/" + m[2], kind] if m and kind else None
 
 
+SYNONYMS = (("벽화마을", "마을"), ("해수욕장", "해변"), ("컨트리클럽", "cc"), ("골프클럽", "cc"), ("gc", "cc"))
+MARKET = re.compile(r"(시장|장터)$")
+
+
+def spot_name(s):
+    s = norm(s)
+    for a, b in SYNONYMS:
+        s = s.replace(a, b)
+    return s
+
+
 def same_place(a, b):
     a, b = stem(norm(a)), stem(norm(b))
     return a == b or (min(len(a), len(b)) >= 2 and (a in b or b in a))
+
+
+def alike(name, title):
+    """관광지 이름이 조금 다르게 적힌 것. '속초해변'='속초해수욕장', '이응다리'='금강보행교(이응다리)'.
+
+    글자가 빠진 것만 받는다. 바뀐 것까지 받으면 월계어린이공원에 하계어린이공원 사진이 붙는다.
+    """
+    a = spot_name(name)
+
+    def close(b):
+        if min(len(a), len(b)) < 3 or re.findall(r"\d+", a) != re.findall(r"\d+", b) or ("어린이" in a) != ("어린이" in b):
+            return False
+        short, long = sorted((a, b), key=len)
+        rest = iter(long)
+        return all(c in rest for c in short) and len(short) / len(long) >= 0.75
+
+    # 괄호 안은 별칭일 때도, 지역 이름일 때도 있다. '미륵암(의정부)' 은 의정부의 모든 가게와 통한다.
+    return close(spot_name(title)) or any(close(spot_name(x)) for x in re.findall(r"\(([^)]+)\)", title))
 
 
 class Photos:
@@ -111,9 +140,17 @@ class Photos:
         reach = 1500 if kind == "spot" else 300
         exact = norm(name)
         cy, cx = self._cell(at)
+        def fits(r):
+            if r["contenttypeid"] in TYPES[kind]:
+                return same_place(name, r["title"]) or kind == "spot" and alike(name, r["title"])
+            if kind != "spot":
+                return False
+            title = norm(r["title"])
+            # 전통시장은 쇼핑으로 분류돼 있다. '정관장 모래내시장점' 같은 가게는 끝 글자로 가린다.
+            return stem(title) == stem(exact) or bool(MARKET.search(exact)) and title.endswith(exact)
+
         found = [r for dy in (-1, 0, 1) for dx in (-1, 0, 1) for r in self.grid[cy + dy, cx + dx]
-                 if meters(at, r["at"]) < reach and same_place(name, r["title"]) and (
-                     r["contenttypeid"] in TYPES[kind] or kind == "spot" and stem(norm(r["title"])) == stem(exact))]
+                 if meters(at, r["at"]) < reach and fits(r)]
         found.sort(key=lambda r: (norm(r["title"]) != exact, meters(at, r["at"])))
         return found[0]["img"] if found else None
 

@@ -41,3 +41,17 @@ def test_사진은_가깝고_종류가_맞을_때만():
 def test_저작권_유형을_모르는_사진은_쓰지_않는다():
     assert e.image_of(kor("가", "12", right="")) is None
     assert e.image_of(kor("가", "12", right="Type3"))[1] == 3
+
+
+def test_이름이_조금_다른_관광지와_전통시장():
+    photos = e.Photos([kor("부산 자갈치시장", "38"), kor("정관장 모래내시장점", "38")])
+    assert photos.near("spot", "자갈치시장", HERE)
+    assert photos.near("spot", "모래내시장", HERE) is None
+    assert e.alike("속초해변", "속초해수욕장")
+    assert e.alike("이응다리", "금강보행교(이응다리)")
+    assert e.alike("에딘버러CC", "에딘버러컨트리클럽")
+    assert not e.alike("부산항 제1부두", "부산항 제2부두")
+    assert not e.alike("부산북구문화빙상센터", "부산북구문화예술회관")
+    assert not e.alike("월계어린이공원", "하계어린이공원")
+    assert not e.alike("와글아이 의정부점", "미륵암(의정부)")
+    assert not e.alike("원주소금산출렁다리", "원주 소금산 울렁다리")
