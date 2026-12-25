@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import build_data as b
 from enrich import image_of, meters
-from info import COMMON, INFO, INTRO, ask, link, overview, plain
+from info import COMMON, INFO, INTRO, ask, link, overview, plain, unglue
 
 SCHEMA = 1  # 앱 lib/data/event.dart 의 schema 와 같이 올린다
 FEST = "KorService2/searchFestival2"
@@ -67,7 +67,7 @@ def spot(r):
 
 def festival(r, code, common, intro):
     out = dict(i=r["contentid"], m=r["modifiedtime"], n=plain(r["title"]), c=code, a=r["eventstartdate"], b=r["eventenddate"], **spot(r))
-    out["d"] = [[label, t] for label, key in FEST_ROWS if (t := plain(intro.get(key))) and len(t) <= 600]
+    out["d"] = [[label, t] for label, key in FEST_ROWS if (t := unglue(plain(intro.get(key)))) and len(t) <= 600]
     if ad := plain(f"{r['addr1']} {r['addr2']}"):
         out["ad"] = ad
     if text := overview(common.get("overview")):

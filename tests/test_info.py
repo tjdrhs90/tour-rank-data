@@ -76,3 +76,12 @@ def test_하루_몫을_다_쓰면_있던_것을_두고_고친_날짜가_같으�
     assert new["o"] == "새 소개" and new["m"] == "2" and len(asked) == 3
     asked.clear()
     assert f.fill(job, {"1": new}, dict.fromkeys((f.COMMON, f.INTRO, f.INFO, f.IMAGES), 9)) == new and not asked
+
+
+def test_붙어_온_글머리에서_줄을_나눈다():
+    assert f.unglue("[하절기(3~10월)]09:00~18:00[동절기(11~2월)]- 09:00~17:00※ 입장은 1시간 전") == (
+        "[하절기(3~10월)]09:00~18:00\n[동절기(11~2월)]\n- 09:00~17:00\n※ 입장은 1시간 전"
+    )
+    assert f.unglue("- 11:00~21:00- 입장 마감 20:00") == "- 11:00~21:00\n- 입장 마감 20:00"
+    for same in ("09:00 - 18:00", "09:00- 18:00", "02-123-4567", "[개인]\n- 어른 3,000원\n※ 무료", "가능(※ 유료)"):
+        assert f.unglue(same) == same

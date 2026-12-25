@@ -36,6 +36,14 @@ FEE = re.compile(r"^(입장료|관람료|이용료|이용요금|이용 요금|�
 PETS = re.compile(r"불가|금지")
 
 
+def unglue(s):
+    """이용시간은 원천에 줄바꿈이 빠져 '18:00[동절기' · '21:00- 입장' 처럼 붙어 온다. 글머리 앞에서 줄을 나눈다."""
+    s = re.sub(r"(?<=[^\s(])[ \t]*(?=\[[^\]\n]{1,40}\])", "\n", s)
+    s = re.sub(r"(?<=[^\s(])[ \t]*(?=※)", "\n", s)
+    # 앞이 띄어져 있으면 '09:00 - 18:00' 일 수 있어, 붙어 있거나 ']' 바로 뒤일 때만 나눈다
+    return re.sub(r"(?<=\])[ \t]+(?=- )|(?<=[^\s\d\-(])(?=- )|(?<=\d)(?=- \D)", "\n", s)
+
+
 def plain(s):
     """꼬리표와 이상한 빈칸을 뗀 글."""
     s = re.sub(r"<br\s*/?>|</p>|</li>", "\n", s or "", flags=re.I)
@@ -60,8 +68,8 @@ def link(s):
 
 
 def rows_of(kind, intro, infos=()):
-    out = [[label, t] for label, key in ROWS.get(kind, ()) if (t := plain(intro.get(key)))]
-    if fee := next((plain(x["infotext"]) for x in infos if FEE.match(x["infoname"].strip()) and plain(x["infotext"])), None):
+    out = [[label, t] for label, key in ROWS.get(kind, ()) if (t := unglue(plain(intro.get(key))))]
+    if fee := next((unglue(plain(x["infotext"])) for x in infos if FEE.match(x["infoname"].strip()) and plain(x["infotext"])), None):
         at = next((i for i, x in enumerate(out) if x[0] == "주차"), len(out))
         out.insert(at, ["요금", fee])
     return [x for x in out if len(x[1]) <= 600]  # 표를 통째로 옮겨 적은 긴 글은 지도에서 보게 둔다
