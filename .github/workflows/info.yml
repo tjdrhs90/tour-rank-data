@@ -1,4 +1,4 @@
-name: 상세·방문자 갱신
+name: 상세·축제·새 숙소 갱신
 
 on:
   schedule:
@@ -32,17 +32,23 @@ jobs:
           pip install -q pytest
           pytest -q
       # 하나가 실패해도 나머지는 낸다. 서로 다른 파일을 쓴다.
+      - id: events
+        continue-on-error: true
+        run: python scripts/events.py
       - id: info
         continue-on-error: true
-        run: python scripts/info.py --no-pets
+        run: python scripts/info.py
       - id: visit
         continue-on-error: true
         run: python scripts/visit.py
+      - id: stays
+        continue-on-error: true
+        run: python scripts/stays.py
       - name: 커밋
         run: |
           git config user.name "tour-rank-data-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A v1/info v1/visit.json history/visit.json
+          git add -A v1/info v1/course v1/fest.json v1/stay.json v1/visit.json history/course.json history/visit.json
           if git diff --cached --quiet; then
             echo "변경 없음"
           else
@@ -51,5 +57,5 @@ jobs:
             git push
           fi
       - name: 하나라도 실패했으면 알린다
-        if: steps.info.outcome == 'failure' || steps.visit.outcome == 'failure'
+        if: steps.events.outcome == 'failure' || steps.stays.outcome == 'failure' || steps.info.outcome == 'failure' || steps.visit.outcome == 'failure'
         run: exit 1

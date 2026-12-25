@@ -46,7 +46,8 @@ def unglue(s):
 
 def plain(s):
     """꼬리표와 이상한 빈칸을 뗀 글."""
-    s = re.sub(r"<br\s*/?>|</p>|</li>", "\n", s or "", flags=re.I)
+    # 코스 글에는 줄바꿈 대신 '\\n' 두 글자가 그대로 온다
+    s = re.sub(r"<br\s*/?>|</p>|</li>|\\n", "\n", s or "", flags=re.I)
     s = html.unescape(re.sub(r"<[^>]+>", "", s)).replace("\xa0", " ").replace("\u200b", "")
     lines = [re.sub(r"[ \t]+", " ", x).strip() for x in s.splitlines()]
     return "\n".join(x for x in lines if x)
@@ -92,7 +93,8 @@ def pet_of(r):
     if not where or PETS.search(where):
         return None
     where = "일부 구역만" if "일부" in where else "모든 구역" if re.search(r"전\s?구역", where) else where
-    notes = [plain(r[k]) for k in ("acmpyPsblCpam", "acmpyNeedMtr", "etcAcmpyInfo")]
+    need = ", ".join(x for x in map(str.strip, plain(r["acmpyNeedMtr"]).split(",")) if x not in ("", "기타", "자유이용"))
+    notes = [plain(r["acmpyPsblCpam"]), need, unglue(plain(r["etcAcmpyInfo"]))]
     note = "\n".join(dict.fromkeys(x for x in notes if x and x not in ("없음", "-")))
     return [where, note if len(note) <= 400 else note[:400].rsplit("\n", 1)[0]]
 

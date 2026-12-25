@@ -85,3 +85,9 @@ def test_붙어_온_글머리에서_줄을_나눈다():
     assert f.unglue("- 11:00~21:00- 입장 마감 20:00") == "- 11:00~21:00\n- 입장 마감 20:00"
     for same in ("09:00 - 18:00", "09:00- 18:00", "02-123-4567", "[개인]\n- 어른 3,000원\n※ 무료", "가능(※ 유료)"):
         assert f.unglue(same) == same
+
+
+def test_글자로_온_줄바꿈과_기타를_정리한다():
+    assert f.plain(r"정원이다. \n&lt;거문고&gt; 소리") == "정원이다.\n<거문고> 소리"
+    row = dict(acmpyTypeCd="전구역 동반가능", acmpyPsblCpam="", acmpyNeedMtr="입마개 착용,목줄 착용,기타", etcAcmpyInfo="")
+    assert f.pet_of(row) == ["모든 구역", "입마개 착용, 목줄 착용"]
