@@ -2,7 +2,7 @@ name: 주간 붐빔 예측 갱신
 
 on:
   schedule:
-    - cron: "30 1 4,11,18,25 * *"   # 이레마다 10:30 KST. 예측이 30일치라 한두 번 걸러도 앱에는 두 주가 남는다
+    - cron: "30 1 4,11,18,25 * *"   # 이레마다 10:30 KST. 예측이 30일치라 한 번 걸러도 앱에는 열사흘이 남는다. 두 번 거르면 앱이 칸을 감춘다
   workflow_dispatch: {}
 
 permissions:
@@ -40,5 +40,7 @@ jobs:
             echo "변경 없음"
           else
             git commit -q -m "붐빔 예측 갱신 $(date -u +%F)"
+            # 7~8분 도는 사이 누가 main 에 올렸으면 그 위에 얹는다. 이 작업은 v1/crowd 만 건드려 겹치지 않는다.
+            git pull -q --rebase origin main
             git push
           fi

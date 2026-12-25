@@ -72,7 +72,7 @@ def nearly(name, other):
 
 def match(spots, names, where, region):
     """순위의 관광지 id → 자료의 이름. 같은 이름, 지역 이름만 다른 것, 가까우면서 이름이 통하는 것 순서로 고른다."""
-    out = {}
+    found = {}
     for s in spots:
         best = None
         for n in names:
@@ -90,8 +90,12 @@ def match(spots, names, where, region):
             key = (level, near if near is not None else 9999, n)
             best = min(best or key, key)
         if best:
-            out[s["i"]] = best[2]
-    return out
+            found[s["i"]] = best
+    # 한 이름을 여럿이 고르면 이름이 가장 잘 맞는 쪽만 남긴다. '자연사박물관'(이화여대)이 '서대문자연사박물관' 의 예측을 받았다.
+    top = {}
+    for level, _, n in found.values():
+        top[n] = min(top.get(n, level), level)
+    return {i: n for i, (level, _, n) in found.items() if level == top[n]}
 
 
 def fetch_region(code):
@@ -123,7 +127,10 @@ def publish(regions, got, kor):
         print(f"붐빔 자료가 {before} → {hit} 곳으로 크게 줄어 지난번 것을 둔다")
         return 1
     for code, f in files.items():
-        b.write_json(b.ROOT / "v1" / "crowd" / f"{code}.json", f)
+        path = b.ROOT / "v1" / "crowd" / f"{code}.json"
+        # 한 지역만 빈 응답이 온 날 멀쩡한 예측을 지우지 않는다. 남겨 둔 것은 날짜가 지나면 앱이 알아서 감춘다.
+        if f["s"] or not path.exists() or not json.loads(path.read_text())["s"]:
+            b.write_json(path, f)
     print(f"붐빔 {hit}/{total}곳, 자료가 없는 지역 {[r['n'] for r in regions if not files[r['c']]['s']]}")
     return 0
 
